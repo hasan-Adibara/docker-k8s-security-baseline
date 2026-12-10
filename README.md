@@ -92,6 +92,63 @@ One admission about the fleet pattern I meet repeatedly: the "temporary" Cluster
 Failure one: `kubectl auth can-i --list` shows nothing useful, and the operator concludes the SA is harmless. Wrong turn twice over: `can-i --list` only enumerates permissions in the current namespace by default, and it does not surface non-resource URLs or subresource permissions. The right check is `kubectl auth can-i --list -n <every namespace that matters>` plus explicit probes (`can-i create pods --all-namespaces`), because "no permissions here" and "no permissions" are different findings. Failure two: Pod Security Admission appears enforced, but privileged pods still schedule. Cause: the namespace label says `privileged` or PSA is in `warn`/`audit` mode only -- enforcement levels and feedback modes are separate fields, and a warn-only configuration generates events nobody reads. The tell is audit events showing `pod-security.kubernetes.io/audit` warnings on every deploy. Failure three: the falco sensor is installed but silent during a real test. Usual cause: the eBPF probe failed to load on a kernel newer than the sensor build -- the pod runs, logs "loaded," and watches nothing. Wrong recovery: trust the green pod status. Right recovery: trigger a control event (a deliberate `/etc/shadow` read in a canary container) and confirm the alert fires end-to-end before trusting the sensor anywhere. Failure four, the classic: the baseline script exits zero on the air-gapped audit host because `kubectl` cannot reach the API server, and the wrapper's `|| true` swallowed the error. The audit report shows green across the board for a cluster that was never checked. Every one of these failures produces a passing checklist, which is the precise reason the baseline's first line must be an assertion that verification actually ran.
 
 If you take one thing from this: a hardening control you have never verified against the running cluster is not a control, it is a wish -- and attackers do not exploit wishes, they exploit the gap between them and the runtime.
+## The dialectic: the strongest defense, stated honestly
+
+The strongest container baseline I have reviewed: pods run as non-root with a read-only root filesystem, every capability dropped except explicit ones, seccomp set to RuntimeDefault or stricter, no service account token mounted unless a workload proves it needs one, NetworkPolicies default-deny on every namespace, admission control (Kyverno or OPA Gatekeeper) enforcing image signatures, pinned digests, and restricted pod specs, images built from distroless bases in a hardened pipeline, and the kubelet protected by webhook authorization with anonymous auth off.
+
+The bypass evolution, each rung from real engagements. Capability discipline dies to the operator exception: the debug pod someone ran with `privileged: true` in a break-glass namespace that quietly became permanent, because break-glass without expiry is just privilege. Admission control dies to the path around it: the `kubectl exec` that needs no admission, the node-level Docker socket a CI runner holds, or the GitOps repo where a compromised committer is the admission control. Where the defense genuinely holds: against a compromised workload trying to escalate inside its own pod.
+
+## End-to-end trace: one exposed dashboard, from anonymous access to node shell
+
+Follow one artifact: a Kubernetes dashboard reachable from the internet, and its first hour.
+
+1. Foothold. The attacker finds the dashboard on a nonstandard port via certificate-transparency scan and logs in with an anonymous-enabled or token-free path.
+2. Enumeration. The dashboard's service account lists pods, secrets, and nodes in its permitted namespace; one secret is a database credential, another is a pull secret for the private registry.
+3. Pivot. The attacker creates a pod in that namespace with `hostPath: /` mounted and privileged true -- the admission policy covers the app namespaces but not this one. Transition: a pod spec becomes node-level access.
+4. Node capture. From inside the pod, the attacker reads the node's kubelet credentials, SSH keys, and the cloud metadata endpoint, harvesting the instance role token.
+5. Persistence. The attacker creates a ClusterRoleBinding for a service account that looks like a monitoring helper, and a CronJob that re-applies it nightly. Transition: compromise survives remediation.
+6. Exit. The attacker exfiltrates the registry credentials and the harvested tokens over the cluster's normal egress.
+
+The audit lesson:.
+
+## Actor tiers: the same cluster, three opponents
+
+Script kiddie: scans for exposed dashboards and kubelets, runs kube-hunter, and pulls the first secret they can list.
+
+Organized intrusion set: starts from a compromised CI credential or a leaked pull secret, lands in one namespace, and moves only through roles the workflows already hold -- a service account here, a node's metadata there, over weeks.
+
+Advanced actor: never touches the API server from outside.
+
+## Detection engineering artifact: Sigma for the privileged pod outside policy
+
+The control that catches hop 3: alert on any pod spec requesting privileged, hostPath, or hostNetwork whose namespace is not an allowlisted one. In Sigma:
+
+```yaml
+title: Privileged Pod Created Outside Allowlisted Namespace
+status: experimental
+logsource:
+category: k8s_audit
+service: kube-apiserver
+detection:
+selection:
+verb: create
+objectRef.resource: pods
+condition: selection and requestObject.spec.privileged=true
+and not objectRef.namespace in allowlist
+falsepositives:
+- sanctioned debug tooling in the break-glass namespace
+level: high
+```
+
+False-positive budget, argued honestly: a raw spec alert drowns in legitimate platform workloads -- observability agents and CNI components are privileged by design, and in one cluster I measured a hundred events a day before allowlisting. That logging is also the remediation for the visibility gap that let hop 3 happen -- the rule and the fix are the same purchase.
+
+## What I would hunt next
+
+Three surfaces this topic implies. The exception inventory: every privileged pod, hostPath mount, and mounted service-account token across the cluster, each with a named owner and expiry -- the exceptions are the cluster's real security posture. And the node egress baseline: what a compromised pod can actually reach from a node -- metadata endpoints, kubelet ports, internal registries -- measured, not assumed. The pod spec is the visible promise; hunt the workflows and exceptions around it.
+
+---
+
+**Hasan Adibara** -- Pentest Team Lead (MTN Irancell), Red Team Operations, Web & Network Penetration Testing. PTES / OWASP / MITRE ATT&CK.
 
 ---
 
