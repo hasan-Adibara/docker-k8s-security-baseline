@@ -1,0 +1,22 @@
+# Lab: Docker/K8s baseline -- offline baseline-vs-live-state verifier (maps to v5-poc/docker-k8s-security-baseline-poc.py)
+# Scope: diff five documented baseline controls against embedded live-state fixtures
+#        (node sysctls, PSA mode, cluster-admin binding, pod securityContext, token automount).
+# No cluster or API server is contacted. Time: about 5 minutes.
+#
+## Steps
+# 1. Verify python exists:
+#      python --version          # 3.8+ is fine
+# 2. Run the verifier:
+#      python v5-poc/docker-k8s-security-baseline-poc.py
+# 3. Expected output (verified): five [FAIL] verdicts, each showing live vs baseline, then
+#      SUMMARY: 5 controls checked, 0 pass, 5 fail -- the checklist was green anyway.
+#    The failures reproduce the README's four real drift patterns: a sysctl key absent from the
+#    kernel, PSA warn-only mistaken for enforce, a 428-day "temporary" cluster-admin binding,
+#    a Helm-merged securityContext missing two fields, and an auto-mounted SA token.
+# 4. Optional live variant (cluster you own): re-run each check against real state --
+#      kubectl auth can-i --list --as=system:serviceaccount:<ns>:<sa> -n <ns>
+#      kubectl get clusterrolebinding -o json | jq -r '.items[] | select(.roleRef.name=="cluster-admin") | .metadata.name'
+#    and diff the answers against your baseline document.
+#
+## Teardown
+# Nothing to tear down -- the script is read-only and writes no files.
